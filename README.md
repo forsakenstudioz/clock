@@ -51,9 +51,6 @@ This creates `installer\DesktopClockSetup.exe`.
 
 ## Publishing a new version
 
-Push a version tag, and GitHub Actions builds the installer and publishes it on the Releases page:
-
-```
-git tag v1.2.0
-git push origin v1.2.0
-```
+Change the number in the `VERSION` file (for example to `1.2.0`) and push to
+`main`. GitHub Actions builds the installer and publishes it on the Releases
+page as `v1.2.0`.
