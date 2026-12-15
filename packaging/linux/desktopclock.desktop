@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Desktop Clock
+Comment=Desktop clock with timer, stopwatch, alarms and world clocks
+Exec=DesktopClock
+Icon=desktopclock
+Categories=Utility;Clock;
+StartupWMClass=DesktopClock
+Terminal=false

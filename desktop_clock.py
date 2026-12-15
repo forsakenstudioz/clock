@@ -222,10 +222,38 @@ WINDOWS_ALARM_TONE = os.path.join(os.environ.get("WINDIR", r"C:\Windows"),
 
 # ---------------------------------------------------------------- settings
 def app_dir():
-    """Folder the clock is installed in (next to the .exe or script)."""
+    """Folder the clock is installed in (next to the .exe or script).
+    For a Linux AppImage: the folder the .AppImage file is in."""
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        return os.path.dirname(os.path.abspath(appimage))
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def clean_env():
+    """Environment for starting other programs (paplay, playerctl...).
+    A packaged app changes LD_LIBRARY_PATH, which can crash them."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False) and not IS_WIN:
+        orig = env.get("LD_LIBRARY_PATH_ORIG")
+        if orig is not None:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def run_quiet(cmd, timeout=3):
+    """Run a command, return its output (or None if it failed)."""
+    import subprocess
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout, env=clean_env())
+        return out.stdout if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def resource_path(name):
@@ -235,16 +263,23 @@ def resource_path(name):
 
 
 def _old_data_dir():
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    """Fallback location: %APPDATA% on Windows, ~/.config on Linux."""
+    if IS_WIN:
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = (os.environ.get("XDG_CONFIG_HOME")
+                or os.path.join(os.path.expanduser("~"), ".config"))
     return os.path.join(base, APP_NAME)
 
 
 def data_dir():
-    """Settings, alarms and error log live in <install folder>\\data.
-    If that folder can't be written to, fall back to %APPDATA%."""
+    """Settings, alarms and error log live in <install folder>/data
+    (next to an AppImage: DesktopClock-data). If that folder can't be
+    written to, fall back to %APPDATA% / ~/.config."""
     if getattr(data_dir, "cached", None):
         return data_dir.cached
-    folder = os.path.join(app_dir(), "data")
+    name = "DesktopClock-data" if os.environ.get("APPIMAGE") else "data"
+    folder = os.path.join(app_dir(), name)
     try:
         os.makedirs(folder, exist_ok=True)
         probe = os.path.join(folder, ".write_test")
@@ -280,11 +315,21 @@ _instance_mutex = None
 
 
 def already_running():
-    """True if another Desktop Clock is already open (Windows only).
-    The mutex name is also used by the installer to close the app."""
+    """True if another Desktop Clock is already open.
+    On Windows the mutex name is also used by the installer."""
     global _instance_mutex
     if not IS_WIN:
-        return False
+        import fcntl
+        import tempfile
+        lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR")
+                            or tempfile.gettempdir(),
+                            f"desktopclock-{os.getuid()}.lock")
+        try:
+            _instance_mutex = open(lock, "w")
+            fcntl.flock(_instance_mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError:
+            return True
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
@@ -362,9 +407,40 @@ def startup_command():
     return f'"{exe}" "{os.path.abspath(__file__)}"'
 
 
+def _autostart_file():
+    base = (os.environ.get("XDG_CONFIG_HOME")
+            or os.path.join(os.path.expanduser("~"), ".config"))
+    return os.path.join(base, "autostart", "DesktopClock.desktop")
+
+
+def _linux_exec_line():
+    if os.environ.get("APPIMAGE"):
+        return f'"{os.environ["APPIMAGE"]}"'
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+
+
+def _linux_set_startup(enabled):
+    path = _autostart_file()
+    try:
+        if enabled:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\nType=Application\n"
+                        "Name=Desktop Clock\n"
+                        f"Exec={_linux_exec_line()}\n"
+                        "X-GNOME-Autostart-enabled=true\n")
+        elif os.path.exists(path):
+            os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
 def startup_enabled():
     if not IS_WIN:
-        return False
+        return os.path.exists(_autostart_file())
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
@@ -376,7 +452,7 @@ def startup_enabled():
 
 def set_startup(enabled):
     if not IS_WIN:
-        return False
+        return _linux_set_startup(enabled)
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
@@ -431,8 +507,16 @@ def fmt_days(days):
     return ", ".join(DAY_NAMES[d] for d in days)
 
 
+PLAYERCTL_CMD = {"play": "play-pause", "next": "next", "prev": "previous"}
+
+
 def press_media_key(name):
     if not IS_WIN:
+        # Linux: playerctl talks to any MPRIS player (Spotify, VLC,
+        # Firefox, Chrome, Rhythmbox...).
+        threading.Thread(target=run_quiet,
+                         args=(["playerctl", PLAYERCTL_CMD[name]],),
+                         daemon=True).start()
         return
     vk = VK_MEDIA[name]
     user32.keybd_event(vk, 0, 0, 0)
@@ -440,6 +524,59 @@ def press_media_key(name):
 
 
 _beeping = threading.Lock()
+BEEP_PATTERN = ((988, 150), (1319, 150), (988, 150), (1319, 300))
+
+# Linux: system alarm sounds that most desktops ship with.
+LINUX_ALARM_TONES = [
+    "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+    "/usr/share/sounds/freedesktop/stereo/complete.oga",
+    "/usr/share/sounds/freedesktop/stereo/bell.oga",
+]
+
+
+def linux_beep_file():
+    """Write the two-tone beep as a small .wav once, return its path."""
+    import tempfile
+    import wave
+    path = os.path.join(tempfile.gettempdir(),
+                        f"desktopclock-beep-{os.getuid()}.wav")
+    if os.path.exists(path):
+        return path
+    rate = 22050
+    frames = bytearray()
+    for freq, ms in BEEP_PATTERN:
+        n = int(rate * ms / 1000)
+        for i in range(n):
+            fade = min(1.0, i / 200, (n - i) / 200)   # no clicks
+            v = int(12000 * fade * math.sin(2 * math.pi * freq * i / rate))
+            frames += v.to_bytes(2, "little", signed=True)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return path
+
+
+def linux_player_command(path):
+    """A command that plays this sound file, using whatever player
+    is installed (PulseAudio / PipeWire / ALSA / ffmpeg / mpv...)."""
+    import shutil
+    ext = os.path.splitext(path)[1].lower()
+    candidates = []
+    if ext in (".wav", ".oga", ".ogg", ".flac"):
+        candidates += [["paplay"], ["pw-play"]]
+    if ext == ".wav":
+        candidates.append(["aplay", "-q"])
+    candidates += [["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+                   ["mpv", "--no-video", "--really-quiet"],
+                   ["mpg123", "-q"],
+                   ["cvlc", "--play-and-exit", "--quiet"],
+                   ["pw-play"]]
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            return cmd + [path]
+    return None
 
 
 def play_alert():
@@ -450,11 +587,14 @@ def play_alert():
         try:
             if IS_WIN:
                 import winsound
-                for freq, ms in ((988, 150), (1319, 150),
-                                 (988, 150), (1319, 300)):
+                for freq, ms in BEEP_PATTERN:
                     winsound.Beep(freq, ms)
             else:
-                print("\a", end="", flush=True)
+                cmd = linux_player_command(linux_beep_file())
+                if cmd:
+                    run_quiet(cmd, timeout=5)
+                else:
+                    print("\a", end="", flush=True)
         except Exception:
             pass
         finally:
@@ -463,13 +603,15 @@ def play_alert():
 
 
 class AlarmSound:
-    """Plays the chosen alarm sound: built-in beep, the Windows alarm
-    tone, or the user's own .wav / .mp3 file (via Windows MCI)."""
+    """Plays the chosen alarm sound: built-in beep, the system alarm
+    tone, or the user's own .wav / .mp3 file (Windows: MCI; Linux:
+    paplay / pw-play / ffplay / mpv...)."""
     ALIAS = "dclock_alarm"
 
     def __init__(self, cfg):
         self.cfg = cfg
         self._open = None
+        self._proc = None          # Linux player process
 
     def _mci(self, command):
         buf = ctypes.create_unicode_buffer(128)
@@ -478,19 +620,25 @@ class AlarmSound:
 
     def _path(self):
         kind = self.cfg["sound"]
-        if kind == "windows" and os.path.exists(WINDOWS_ALARM_TONE):
-            return WINDOWS_ALARM_TONE
+        if kind == "windows":
+            tones = [WINDOWS_ALARM_TONE] if IS_WIN else LINUX_ALARM_TONES
+            for tone in tones:
+                if os.path.exists(tone):
+                    return tone
         if kind == "file" and os.path.exists(self.cfg["sound_file"]):
             return self.cfg["sound_file"]
         return None
 
     def uses_file(self):
-        return IS_WIN and self._path() is not None
+        return self._path() is not None
 
     def play_once(self):
-        path = self._path() if IS_WIN else None
+        path = self._path()
         if not path:
             play_alert()
+            return
+        if not IS_WIN:
+            self._linux_play(path)
             return
         try:
             if self._open != path:
@@ -508,6 +656,22 @@ class AlarmSound:
             log_error("alarm sound")
             play_alert()
 
+    def _linux_play(self, path):
+        import subprocess
+        if self._proc and self._proc.poll() is None:
+            return                          # still playing: keep looping
+        cmd = linux_player_command(path)
+        if not cmd:
+            play_alert()
+            return
+        try:
+            self._proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=clean_env())
+        except OSError:
+            log_error("alarm sound")
+            play_alert()
+
     def stop(self):
         if self._open and IS_WIN:
             try:
@@ -516,6 +680,30 @@ class AlarmSound:
             except Exception:
                 pass
         self._open = None
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except OSError:
+                pass
+        self._proc = None
+
+
+def pick_fonts(root):
+    """Use Segoe UI on Windows, a good installed font on Linux."""
+    global FONT, SYMBOL_FONT
+    from tkinter import font as tkfont
+    families = set(tkfont.families(root))
+    for name in ("Segoe UI", "Ubuntu", "Cantarell", "Noto Sans",
+                 "DejaVu Sans", "Liberation Sans"):
+        if name in families:
+            FONT = name
+            break
+    if "Segoe UI Symbol" in families:
+        SYMBOL_FONT = "Segoe UI Symbol"
+    elif "DejaVu Sans" in families:
+        SYMBOL_FONT = "DejaVu Sans"
+    else:
+        SYMBOL_FONT = FONT
 
 
 def fmt_wall(when, hour_24):
@@ -536,6 +724,7 @@ class MediaWatcher(threading.Thread):
 
     def run(self):
         if not IS_WIN:
+            self._linux_loop()
             return
         try:
             from winrt.windows.media.control import \
@@ -546,6 +735,25 @@ class MediaWatcher(threading.Thread):
             asyncio.run(self._loop(Manager))
         except Exception:
             log_error("media watcher stopped")
+
+    def _linux_loop(self):
+        """Linux: ask playerctl (MPRIS) what's playing."""
+        import shutil
+        if not shutil.which("playerctl"):
+            return
+        self.available = True
+        fmt = "{{status}}\t{{title}}\t{{artist}}"
+        while True:
+            out = run_quiet(["playerctl", "metadata", "--format", fmt])
+            info = None
+            if out:
+                parts = (out.rstrip("\n").split("\t") + ["", "", ""])[:3]
+                status, title, artist = parts
+                if status in ("Playing", "Paused") and (title or artist):
+                    info = {"title": title, "artist": artist,
+                            "playing": status == "Playing"}
+            self.info = info
+            time.sleep(0.8)
 
     async def _loop(self, Manager):
         manager = await Manager.request_async()
@@ -602,17 +810,21 @@ class DesktopClock:
         self.media = MediaWatcher()
         self.media.start()
 
-        self.root = tk.Tk()
+        self.root = tk.Tk(className="DesktopClock")
         self.root.report_callback_exception = \
             lambda *a: log_error("callback error")
         self.root.title("Desktop Clock")
         self.root.resizable(False, False)
-        icon = resource_path("clock.ico")
-        if IS_WIN and os.path.exists(icon):
-            try:   # used by every window of the app
-                self.root.iconbitmap(default=icon)
-            except tk.TclError:
-                pass
+        pick_fonts(self.root)
+        try:   # icon used by every window of the app
+            if IS_WIN:
+                if os.path.exists(resource_path("clock.ico")):
+                    self.root.iconbitmap(default=resource_path("clock.ico"))
+            elif os.path.exists(resource_path("clock.png")):
+                self._icon = tk.PhotoImage(file=resource_path("clock.png"))
+                self.root.iconphoto(True, self._icon)
+        except tk.TclError:
+            pass
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
         self._build_face()
@@ -791,7 +1003,8 @@ class DesktopClock:
         al.add_separator()
         al.add_radiobutton(label="Sound: Beep", variable=self.v_sound,
                            value="beep", command=ch)
-        al.add_radiobutton(label="Sound: Windows alarm tone",
+        al.add_radiobutton(label="Sound: Windows alarm tone" if IS_WIN
+                           else "Sound: System alarm tone",
                            variable=self.v_sound, value="windows",
                            command=ch)
         al.add_radiobutton(label="Sound: My own file (.wav / .mp3)",
@@ -860,9 +1073,11 @@ class DesktopClock:
                            value="solid", command=ch)
         bg.add_radiobutton(label="Semi-transparent", variable=self.v_bg,
                            value="semi", command=ch)
-        bg.add_radiobutton(label="Transparent (text only)",
+        bg.add_radiobutton(label="Transparent (text only)" if IS_WIN
+                           else "Transparent (text only - Windows only)",
                            variable=self.v_bg, value="transparent",
-                           command=ch)
+                           command=ch,
+                           state="normal" if IS_WIN else "disabled")
         bg.add_separator()
         for pct in (95, 85, 70, 50):
             bg.add_radiobutton(label=f"Opacity {pct}% (semi-transparent)",
@@ -891,7 +1106,8 @@ class DesktopClock:
                           command=ch)
         m.add_command(label="Move to top-right corner",
                       command=self._move_to_corner)
-        m.add_checkbutton(label="Start with Windows",
+        m.add_checkbutton(label="Start with Windows" if IS_WIN
+                          else "Start when I log in",
                           variable=self.v_startup,
                           command=self._toggle_startup)
         m.add_separator()
@@ -1048,7 +1264,8 @@ class DesktopClock:
                 r.attributes("-transparentcolor", "")
             if transparent:
                 alpha = 0.6
-            elif c["background"] == "semi":
+            elif c["background"] in ("semi", "transparent"):
+                # ("transparent" on Linux, which can't do text-only)
                 alpha = c["opacity"]
             else:
                 alpha = 1.0
@@ -1104,9 +1321,13 @@ class DesktopClock:
     def _send_to_back(self):
         """Desktop mode: put the clock just above the desktop - not below
         it, which would hide it and make it unclickable."""
-        if not (IS_WIN and self.cfg["layer"] == "desktop"):
+        if self.cfg["layer"] != "desktop" or self._dragging:
             return
-        if self._dragging:
+        if not IS_WIN:
+            try:              # Linux: keep it below other windows
+                self.root.lower()
+            except tk.TclError:
+                pass
             return
         try:
             desktop = user32.FindWindowW("Progman", None)
@@ -1961,7 +2182,11 @@ class WorldClockDialog:
 
         d.update_idletasks()
         d.geometry(f"+{parent.winfo_rootx() + 30}+{parent.winfo_rooty() + 30}")
-        d.grab_set()
+        try:      # Linux: a window must be visible before grabbing
+            d.wait_visibility()
+            d.grab_set()
+        except tk.TclError:
+            pass
         self.search.focus_set()
         d.wait_window()
 
@@ -2089,7 +2314,11 @@ class AlarmDialog:
 
         d.update_idletasks()
         d.geometry(f"+{parent.winfo_rootx() + 30}+{parent.winfo_rooty() + 30}")
-        d.grab_set()
+        try:      # Linux: a window must be visible before grabbing
+            d.wait_visibility()
+            d.grab_set()
+        except tk.TclError:
+            pass
         self.label.focus_set()
         d.wait_window()
 

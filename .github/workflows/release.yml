@@ -1,7 +1,8 @@
 name: Build and release
 
 # Change the number in VERSION and push to main: GitHub builds the Windows
-# installer and publishes it on the Releases page as v<VERSION>.
+# installer and the Linux AppImage / tar.gz, and publishes them on the
+# Releases page as v<VERSION>.
 # (If that version was already released, it just builds, no new release.)
 on:
   push:
@@ -12,6 +13,8 @@ on:
       - installer.iss
       - requirements.txt
       - clock.ico
+      - clock.png
+      - packaging/**
       - .github/workflows/release.yml
   workflow_dispatch:
 
@@ -19,11 +22,29 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version="$(tr -d ' \r\n' < VERSION)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "Version $version is already released - building only."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -39,19 +60,6 @@ jobs:
           --name DesktopClock --icon clock.ico --add-data "clock.ico;."
           --collect-all winrt --collect-all tzdata desktop_clock.py
 
-      - name: Work out version
-        id: version
-        shell: bash
-        run: |
-          version="$(tr -d ' \r\n' < VERSION)"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
-            echo "Version $version is already released - building only."
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build installer
         shell: pwsh
         run: |
@@ -59,34 +67,101 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" installer.iss
+          & $iscc "/DMyAppVersion=${{ needs.version.outputs.version }}" installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Make portable zip
         shell: pwsh
-        run: Compress-Archive -Path dist\DesktopClock\* -DestinationPath installer\DesktopClock-portable.zip
+        run: Compress-Archive -Path dist\DesktopClock\* -DestinationPath installer\DesktopClock-windows-portable.zip
 
-      - name: Upload build (for manual runs)
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: DesktopClock
-          path: installer/*
+          name: windows
+          path: |
+            installer/DesktopClockSetup.exe
+            installer/DesktopClock-windows-portable.zip
 
-      - name: Publish release
-        if: steps.version.outputs.release == 'true'
-        uses: softprops/action-gh-release@v2
+  linux:
+    needs: version
+    # Older Ubuntu = works on more Linux versions (glibc 2.35+).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tk-dev libtk8.6 libfuse2 file
+
+      - uses: actions/setup-python@v5
         with:
-          tag_name: v${{ steps.version.outputs.version }}
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip pyinstaller tzdata
+          python -c "import tkinter; tkinter.Tcl(); print('tkinter OK')"
+
+      - name: Build app
+        run: >
+          python -m PyInstaller --noconfirm --clean --onedir --windowed
+          --name DesktopClock --add-data "clock.png:." --add-data "clock.ico:."
+          --collect-all tzdata desktop_clock.py
+
+      - name: Make portable tar.gz
+        run: |
+          mkdir -p out
+          cp packaging/linux/install-menu-shortcut.sh dist/DesktopClock/
+          tar -C dist -czf out/DesktopClock-linux-x86_64.tar.gz DesktopClock
+
+      - name: Make AppImage
+        run: |
+          mkdir -p AppDir/usr/lib
+          cp -r dist/DesktopClock AppDir/usr/lib/DesktopClock
+          rm -f AppDir/usr/lib/DesktopClock/install-menu-shortcut.sh
+          cp packaging/linux/AppRun AppDir/AppRun
+          chmod +x AppDir/AppRun
+          cp packaging/linux/desktopclock.desktop AppDir/
+          cp clock.png AppDir/desktopclock.png
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run --no-appstream AppDir out/DesktopClock-x86_64.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*
+
+  release:
+    needs: [version, windows, linux]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
           target_commitish: ${{ github.sha }}
           make_latest: true
-          name: Desktop Clock ${{ steps.version.outputs.version }}
-          files: |
-            installer/DesktopClockSetup.exe
-            installer/DesktopClock-portable.zip
+          name: Desktop Clock ${{ needs.version.outputs.version }}
+          files: files/*
           body: |
             ## Download
-            - **DesktopClockSetup.exe** - installer (recommended). Double-click and follow the steps.
-            - **DesktopClock-portable.zip** - no install: unzip anywhere and run `DesktopClock.exe`.
+
+            ### Windows 10 / 11
+            - **DesktopClockSetup.exe**: installer (recommended). Double-click it and follow the steps.
+            - **DesktopClock-windows-portable.zip**: no install. Unzip anywhere and run `DesktopClock.exe`.
 
             Windows may show "Windows protected your PC" because the app isn't code-signed.
             Click **More info** -> **Run anyway**.
+
+            ### Linux (64-bit)
+            - **DesktopClock-x86_64.AppImage**: one file. Make it executable (right-click -> Properties -> Allow executing, or `chmod +x DesktopClock-x86_64.AppImage`) and double-click it.
+            - **DesktopClock-linux-x86_64.tar.gz**: portable folder. Extract it and run `DesktopClock`. Run `install-menu-shortcut.sh` to add it to your app menu.
+
+            On Ubuntu 22.04+, if the AppImage doesn't open: `sudo apt install libfuse2` (Ubuntu 24.04: `libfuse2t64`).
+            For the music bar on Linux: `sudo apt install playerctl`.
