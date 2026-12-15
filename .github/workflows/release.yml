@@ -1,0 +1,79 @@
+name: Build and release
+
+# Push a tag like v1.2.0 to build the Windows installer and publish it
+# on the Releases page. "Run workflow" on the Actions tab builds it too
+# (as a downloadable artifact, without making a release).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          python -m pip install -r requirements.txt
+
+      - name: Build app
+        run: >
+          python -m PyInstaller --noconfirm --clean --onedir --noconsole
+          --name DesktopClock --icon clock.ico --add-data "clock.ico;."
+          --collect-all winrt --collect-all tzdata desktop_clock.py
+
+      - name: Work out version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Make portable zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\DesktopClock\* -DestinationPath installer\DesktopClock-portable.zip
+
+      - name: Upload build (for manual runs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DesktopClock
+          path: installer/*
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Desktop Clock ${{ steps.version.outputs.version }}
+          files: |
+            installer/DesktopClockSetup.exe
+            installer/DesktopClock-portable.zip
+          body: |
+            ## Download
+            - **DesktopClockSetup.exe** - installer (recommended). Double-click and follow the steps.
+            - **DesktopClock-portable.zip** - no install: unzip anywhere and run `DesktopClock.exe`.
+
+            Windows may show "Windows protected your PC" because the app isn't code-signed.
+            Click **More info** -> **Run anyway**.
