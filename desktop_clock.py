@@ -40,6 +40,16 @@ SIZES = {
     "huge": (84, 22),
 }
 SIZE_ORDER = ["small", "medium", "large", "huge"]
+MIN_FONT, MAX_FONT = 9, 200     # limits when dragging a corner
+FULLSCREEN_FONT = 14            # small clock over full-screen videos
+GRIP = 14                       # how close to a corner counts as "corner"
+SNAP = 14                       # how close to a screen edge it snaps
+# Small-text size for a time size; sizes in between are interpolated.
+SMALL_TEXT = [(9, 6), (14, 8), (22, 10), (36, 12), (56, 16), (84, 22),
+              (200, 50)]
+# When the clock gets small, extras disappear below these time sizes.
+HIDE_BELOW = {"music": 18, "world": 15, "alarm": 15, "date": 12,
+              "countdown": 11}
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 # ------------------------------------------------------- Windows API setup
@@ -56,6 +66,29 @@ if IS_WIN:
                                     ctypes.c_int, ctypes.c_int,
                                     ctypes.c_int, ctypes.c_int,
                                     wintypes.UINT]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetWindowRect.argtypes = [wintypes.HWND,
+                                     ctypes.POINTER(wintypes.RECT)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                     ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.MonitorFromWindow.restype = wintypes.HANDLE
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE,
+                                       ctypes.POINTER(MONITORINFO)]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                    wintypes.WPARAM, wintypes.LPARAM]
+HWND_TOPMOST = -1
 GW_HWNDPREV = 3
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 
@@ -72,7 +105,19 @@ DEFAULTS = {
     "opacity": 0.85,
     "text_color": "#FFFFFF",
     "bg_color": "#1E1E1E",
-    "size": "medium",
+    "size": "medium",          # small | medium | large | huge
+    "font_size": None,         # own size (dragged corner); None = "size"
+    "snap": True,              # line up with the screen edges
+    "fs_mini": True,           # small clock over full-screen videos
+    "fs_size": FULLSCREEN_FONT,
+    "fs_x": None,              # None = top-right corner
+    "fs_y": None,
+    "show_countdown": True,    # days left until the next exam
+    "countdowns": [],          # {"name": "Exam", "date": "2027-02-28"}
+    "pomo_focus": 25,          # minutes
+    "pomo_break": 5,
+    "pomo_long": 15,           # break after every 4th focus session
+    "pomo_log": {},            # {"2026-12-23": {"sessions": 4, "seconds": 6000}}
     "locked": False,
     "x": None,
     "y": None,
@@ -382,7 +427,109 @@ def load_settings():
     for w in cfg["world_clocks"]:
         w["name"] = str(w.get("name") or w["zone"].split("/")[-1]
                         .replace("_", " "))
+    clean_new_settings(cfg)
     return cfg
+
+
+def clamp_font(value):
+    return max(MIN_FONT, min(MAX_FONT, int(value)))
+
+
+def small_text_size(font_size):
+    """Size of the small text that suits this time size."""
+    for (t0, s0), (t1, s1) in zip(SMALL_TEXT, SMALL_TEXT[1:]):
+        if font_size <= t1:
+            return max(6, round(s0 + (font_size - t0) * (s1 - s0)
+                                / (t1 - t0)))
+    return SMALL_TEXT[-1][1]
+
+
+def parse_date(text):
+    try:
+        return dt.date.fromisoformat(str(text))
+    except ValueError:
+        return None
+
+
+def days_left_text(day, today=None):
+    n = (day - (today or dt.date.today())).days
+    if n < 0:
+        return "passed"
+    return "today!" if n == 0 else "tomorrow" if n == 1 else f"{n} days"
+
+
+def clean_new_settings(cfg):
+    """Repair hand-edited or damaged values of the newer settings."""
+    def number(key, lo, hi):
+        v = cfg[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            v = DEFAULTS[key]
+        cfg[key] = max(lo, min(hi, int(v)))
+    if cfg["font_size"] is not None:
+        try:
+            cfg["font_size"] = clamp_font(cfg["font_size"])
+        except (TypeError, ValueError):
+            cfg["font_size"] = None
+    number("fs_size", MIN_FONT, MAX_FONT)
+    number("pomo_focus", 1, 180)
+    number("pomo_break", 1, 60)
+    number("pomo_long", 1, 120)
+    if not all(isinstance(cfg[k], int) for k in ("fs_x", "fs_y")):
+        cfg["fs_x"] = cfg["fs_y"] = None
+    items = cfg["countdowns"] if isinstance(cfg["countdowns"], list) else []
+    cfg["countdowns"] = [{"name": str(c.get("name") or "Exam"),
+                          "date": c["date"]} for c in items
+                         if isinstance(c, dict) and parse_date(c.get("date"))]
+    log = cfg["pomo_log"] if isinstance(cfg["pomo_log"], dict) else {}
+    cfg["pomo_log"] = {
+        day: v for day, v in log.items()
+        if parse_date(day) and isinstance(v, dict)
+        and all(isinstance(v.get(k), int) for k in ("sessions", "seconds"))}
+
+
+# -------------------------------------------------------- screen helpers
+# Windows' own full-screen surfaces: desktop, Alt+Tab, Start, lock screen.
+NOT_FULLSCREEN = {"Progman", "WorkerW", "Shell_TrayWnd",
+                  "XamlExplorerHostIslandWindow", "MultitaskingViewFrame",
+                  "ForegroundStaging", "Windows.UI.Core.CoreWindow"}
+
+
+def window_rect(hwnd):
+    r = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return None
+    return r.left, r.top, r.right, r.bottom
+
+
+def monitor_rects(hwnd):
+    """(whole monitor, area without the taskbar) for a window."""
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    monitor = user32.MonitorFromWindow(hwnd, 2)       # 2 = nearest
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return None
+    return tuple((r.left, r.top, r.right, r.bottom)
+                 for r in (info.rcMonitor, info.rcWork))
+
+
+def is_fullscreen(hwnd):
+    """True if this window covers its whole monitor (video, game...)."""
+    if not hwnd or not user32.IsWindowVisible(hwnd):
+        return False
+    name = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, name, 64)
+    if name.value in NOT_FULLSCREEN:
+        return False
+    r, rects = window_rect(hwnd), monitor_rects(hwnd)
+    if not r or not rects:
+        return False
+    m = rects[0]
+    if r == m:
+        return True
+    # Bigger than the monitor: full screen, unless it has a title bar
+    # (a maximised window when the taskbar hides itself).
+    has_title = (user32.GetWindowLongW(hwnd, -16) & 0xC00000) == 0xC00000
+    return (r[0] <= m[0] and r[1] <= m[1] and r[2] >= m[2] and r[3] >= m[3]
+            and not has_title)
 
 
 def save_settings(cfg):
@@ -792,9 +939,18 @@ class DesktopClock:
         self.cfg = load_settings()
         self._drag_dx = self._drag_dy = 0
         self._dragging = False
+        self._drag_from = None
         self._borderless = None   # unknown until first applied
         self._hover = False
         self._hover_until = 0.0
+        self._resize = None       # details of a corner drag in progress
+        self._mini = False        # small clock over a full-screen window
+        self._fs_hwnd = None      # that full-screen window
+        self._fs_seen = 0
+        self._fs_checked = 0.0
+        # Pomodoro: phase is None | "focus" | "break" | "long"
+        self.pomo = {"phase": None, "running": False, "end": 0.0,
+                     "remaining": 0.0, "done": 0}
 
         # Timer / stopwatch / alarm state
         self.timer = {"running": False, "end": 0.0, "remaining": 0.0,
@@ -839,8 +995,20 @@ class DesktopClock:
             set_startup(True)
         self.v_startup.set(startup_enabled())
 
+        if IS_WIN:
+            threading.Thread(target=self._keep_awake, daemon=True,
+                             args=(self.root.winfo_id(),)).start()
         self._tick()
         self._fast_loop()
+
+    @staticmethod
+    def _keep_awake(hwnd):
+        """Tk can miss its own timer when another program captures the
+        window (screenshots, previews). The clock would then stand still,
+        and alarms ring late, until the next mouse move. An empty message
+        twice a second wakes it up."""
+        while user32.PostMessageW(hwnd, 0, 0, 0):      # 0 = WM_NULL
+            time.sleep(0.5)
 
     # ------------------------------------------------------------- face
     def _build_face(self):
@@ -855,17 +1023,19 @@ class DesktopClock:
         self.date_label.grid(row=1, column=0)
         self.status_label = tk.Label(self.frame)
         self.status_label.grid(row=2, column=0)
+        self.count_label = tk.Label(self.frame)
+        self.count_label.grid(row=3, column=0)
         self.alarm_label = tk.Label(self.frame)
-        self.alarm_label.grid(row=3, column=0)
+        self.alarm_label.grid(row=4, column=0)
 
         # World clocks: one row per city (filled by rebuild_world_rows)
         self.world_frame = tk.Frame(self.frame)
-        self.world_frame.grid(row=4, column=0, pady=(4, 0))
+        self.world_frame.grid(row=5, column=0, pady=(4, 0))
         self._world_rows = []          # (name_label, time_label, zone)
 
         # Music bar: song title + buttons
         self.media_frame = tk.Frame(self.frame)
-        self.media_frame.grid(row=5, column=0, pady=(4, 0))
+        self.media_frame.grid(row=6, column=0, pady=(4, 0))
         self.song_label = tk.Label(self.media_frame)
         self.song_label.pack()
         self.btn_frame = tk.Frame(self.media_frame)
@@ -882,8 +1052,13 @@ class DesktopClock:
             b.bind("<Button-1>", lambda e, k=key: self.media_button(k))
             b.bind("<Button-3>", self._show_menu)
 
+        # Small handle in the corner, visible while the mouse is over
+        # the clock. (All four corners can be dragged.)
+        self.grip = tk.Label(r, text="◢", bd=0, padx=0, pady=0)
+
         self._bg_widgets = [r, self.frame, self.time_label, self.date_label,
                             self.status_label, self.alarm_label,
+                            self.count_label, self.grip,
                             self.world_frame,
                             self.media_frame, self.song_label,
                             self.btn_frame, self.btn_prev, self.btn_play,
@@ -891,19 +1066,24 @@ class DesktopClock:
 
         for w in (r, self.frame, self.time_label, self.date_label,
                   self.status_label, self.alarm_label, self.song_label,
-                  self.media_frame, self.world_frame):
+                  self.media_frame, self.world_frame, self.count_label,
+                  self.grip):
             self._bind_face(w)
         for w in (self.time_label, self.date_label, self.status_label):
             w.bind("<Double-Button-1>", lambda e: self.open_tools())
         self.alarm_label.bind("<Double-Button-1>",
                               lambda e: self.open_tools("alarms"))
+        self.count_label.bind("<Double-Button-1>",
+                              lambda e: self.open_tools("countdown"))
         r.bind("<FocusIn>", lambda e: self._send_to_back())
 
     def _bind_face(self, w):
-        """Drag with left mouse, menu with right, resize with Ctrl+wheel."""
+        """Drag to move, drag a corner (or Ctrl+wheel) to resize,
+        right-click for the menu."""
         w.bind("<Button-1>", self._start_drag)
         w.bind("<B1-Motion>", self._drag)
         w.bind("<ButtonRelease-1>", self._end_drag)
+        w.bind("<Motion>", self._update_cursor)
         w.bind("<Button-3>", self._show_menu)
         w.bind("<Control-MouseWheel>", self._wheel_resize)
 
@@ -932,7 +1112,7 @@ class DesktopClock:
         self.update_world_clocks()
 
     def _style_world_rows(self):
-        _, small = SIZES[self.cfg["size"]]
+        small = small_text_size(self.font_size())
         fg = self.cfg["text_color"]
         bg = self.world_frame.cget("bg")
         for name_lbl, time_lbl, _ in self._world_rows:
@@ -940,7 +1120,8 @@ class DesktopClock:
             time_lbl.config(font=(FONT, small, "bold"), fg=fg, bg=bg)
 
     def update_world_clocks(self):
-        show = self.cfg["show_world"] and self._world_rows
+        show = (self.cfg["show_world"] and self._world_rows
+                and self._fits("world"))
         if not show:
             self.world_frame.grid_remove()
             return
@@ -961,7 +1142,11 @@ class DesktopClock:
         self.v_date = tk.BooleanVar(value=c["show_date"])
         self.v_bg = tk.StringVar(value=c["background"])
         self.v_opacity = tk.DoubleVar(value=c["opacity"])
-        self.v_size = tk.StringVar(value=c["size"])
+        self.v_size = tk.StringVar(
+            value="" if c["font_size"] else c["size"])
+        self.v_snap = tk.BooleanVar(value=c["snap"])
+        self.v_fs = tk.BooleanVar(value=c["fs_mini"])
+        self.v_count = tk.BooleanVar(value=c["show_countdown"])
         self.v_locked = tk.BooleanVar(value=c["locked"])
         self.v_status = tk.BooleanVar(value=c["show_status"])
         self.v_music = tk.StringVar(value=c["music_bar"])
@@ -980,6 +1165,10 @@ class DesktopClock:
                       command=lambda: self.open_tools("timer"))
         m.add_command(label="Stopwatch...",
                       command=lambda: self.open_tools("stopwatch"))
+        m.add_command(label="Pomodoro...",
+                      command=lambda: self.open_tools("pomodoro"))
+        m.add_command(label="Exam countdown...",
+                      command=lambda: self.open_tools("countdown"))
         m.add_command(label="Alarms...",
                       command=lambda: self.open_tools("alarms"))
         m.add_command(label="World clocks...",
@@ -1033,8 +1222,10 @@ class DesktopClock:
                               variable=self.v_music, value="off",
                               command=ch)
         m.add_cascade(label="Music", menu=music)
-        m.add_checkbutton(label="Show running timer / stopwatch on clock",
+        m.add_checkbutton(label="Show running timer / stopwatch / Pomodoro on clock",
                           variable=self.v_status, command=ch)
+        m.add_checkbutton(label="Show exam countdown on clock",
+                          variable=self.v_count, command=ch)
         m.add_checkbutton(label="Show next alarm on clock",
                           variable=self.v_next, command=ch)
         m.add_checkbutton(label="Show world clocks on clock",
@@ -1057,6 +1248,19 @@ class DesktopClock:
         view.add_radiobutton(label="Stay on desktop (behind other windows)",
                              variable=self.v_layer, value="desktop",
                              command=ch)
+        view.add_separator()
+        view.add_checkbutton(label="Small clock over full-screen videos"
+                             if IS_WIN else
+                             "Small clock over full-screen videos "
+                             "(Windows only)",
+                             variable=self.v_fs, command=ch,
+                             state="normal" if IS_WIN else "disabled")
+        view.add_command(label="Reset the full-screen clock's size and place",
+                         command=self._reset_fullscreen_clock,
+                         state="normal" if IS_WIN else "disabled")
+        view.add_separator()
+        view.add_checkbutton(label="Snap to screen edges",
+                             variable=self.v_snap, command=ch)
         m.add_cascade(label="Window", menu=view)
 
         fmt = tk.Menu(m, tearoff=0)
@@ -1099,10 +1303,10 @@ class DesktopClock:
             size.add_radiobutton(label=name.capitalize(),
                                  variable=self.v_size, value=name,
                                  command=ch)
-        m.add_cascade(label="Size  (Ctrl + mouse wheel)", menu=size)
+        m.add_cascade(label="Size  (or drag a corner of the clock)", menu=size)
         m.add_separator()
 
-        m.add_checkbutton(label="Lock position", variable=self.v_locked,
+        m.add_checkbutton(label="Lock position and size", variable=self.v_locked,
                           command=ch)
         m.add_command(label="Move to top-right corner",
                       command=self._move_to_corner)
@@ -1129,7 +1333,12 @@ class DesktopClock:
         c["show_date"] = self.v_date.get()
         c["background"] = self.v_bg.get()
         c["opacity"] = round(self.v_opacity.get(), 2)
-        c["size"] = self.v_size.get()
+        if self.v_size.get():              # "" = own size, keep it
+            c["size"] = self.v_size.get()
+            c["font_size"] = None
+        c["snap"] = self.v_snap.get()
+        c["fs_mini"] = self.v_fs.get()
+        c["show_countdown"] = self.v_count.get()
         c["locked"] = self.v_locked.get()
         c["show_status"] = self.v_status.get()
         c["music_bar"] = self.v_music.get()
@@ -1189,11 +1398,112 @@ class DesktopClock:
         if not set_startup(wanted):
             self.v_startup.set(not wanted)
 
+    # ------------------------------------------------------------ size
+    def font_size(self):
+        c = self.cfg
+        if self._mini:
+            return c["fs_size"]
+        return c["font_size"] or SIZES[c["size"]][0]
+
+    def _set_font_size(self, size):
+        """Change the size of whichever clock is showing now."""
+        size = clamp_font(size)
+        if size == self.font_size():
+            return
+        if self._mini:
+            self.cfg["fs_size"] = size
+        else:
+            self.cfg["font_size"] = size
+            self.v_size.set("")
+        self._apply_sizes()
+        self.root.update_idletasks()
+
+    def _fits(self, part):
+        """Is there room for this extra at the current size?"""
+        if self._mini and part != "countdown":
+            return False           # over a video: time and countdowns only
+        return self.font_size() >= HIDE_BELOW[part]
+
+    def _apply_sizes(self):
+        """Scale every font and gap to the current size."""
+        c, t_size = self.cfg, self.font_size()
+        small = small_text_size(t_size)
+        fg = c["text_color"]
+        self.time_label.config(font=(FONT, t_size, "bold"), fg=fg)
+        self.date_label.config(font=(FONT, small), fg=fg)
+        self.status_label.config(font=(FONT, small, "bold"), fg=fg)
+        self.count_label.config(font=(FONT, small, "bold"), fg=fg)
+        self.alarm_label.config(font=(FONT, max(small - 1, 6)), fg=fg)
+        self.song_label.config(font=(FONT, max(small - 2, 6)), fg=fg)
+        self.grip.config(font=(SYMBOL_FONT, max(6, min(small - 2, 12))),
+                         fg=fg)
+        for b in (self.btn_prev, self.btn_play, self.btn_next):
+            b.config(font=(SYMBOL_FONT, small + 2), fg=fg,
+                     padx=max(2, small // 2))
+        self.frame.config(padx=max(4, min(18, t_size // 2)),
+                          pady=max(1, min(8, t_size // 4)))
+        # Labels keep a 1px border by default; drop it on tiny clocks.
+        for w in (self.time_label, self.date_label, self.status_label,
+                  self.count_label, self.alarm_label):
+            w.config(pady=0 if t_size < 18 else 1)
+        if c["show_date"] and self._fits("date"):
+            self.date_label.grid()
+        else:
+            self.date_label.grid_remove()
+        self._style_world_rows()
+        self._update_status()
+        self.update_countdown()
+        self.update_next_alarm()
+        self.update_world_clocks()
+        self._update_media_bar(force=True)
+
     def _wheel_resize(self, event):
-        i = SIZE_ORDER.index(self.cfg["size"])
-        i = min(i + 1, len(SIZE_ORDER) - 1) if event.delta > 0 else max(i - 1, 0)
-        self.v_size.set(SIZE_ORDER[i])
-        self._on_menu_change()
+        if self.cfg["locked"] or not event.delta:
+            return
+        size = self.font_size()
+        step = max(1, round(size * 0.08))
+        self._set_font_size(size + (step if event.delta > 0 else -step))
+        save_settings(self.cfg)
+
+    def _corner_at(self, x_root, y_root):
+        """Which corner the mouse is on, as (-1|1, -1|1), or None."""
+        r = self.root
+        x, y = x_root - r.winfo_rootx(), y_root - r.winfo_rooty()
+        w, h = r.winfo_width(), r.winfo_height()
+        reach = max(5, min(GRIP, h // 3))
+        sx = -1 if 0 <= x < reach else 1 if w - reach <= x < w else 0
+        sy = -1 if 0 <= y < reach else 1 if h - reach <= y < h else 0
+        return (sx, sy) if sx and sy else None
+
+    def _update_cursor(self, event):
+        corner = None if self.cfg["locked"] else \
+            self._corner_at(event.x_root, event.y_root)
+        if not corner:
+            cursor = ""
+        elif IS_WIN:
+            cursor = ("size_nw_se" if corner[0] == corner[1]
+                      else "size_ne_sw")
+        else:
+            cursor = {(1, 1): "bottom_right_corner",
+                      (-1, -1): "top_left_corner",
+                      (1, -1): "top_right_corner",
+                      (-1, 1): "bottom_left_corner"}[corner]
+        if str(event.widget.cget("cursor")) != cursor:
+            event.widget.config(cursor=cursor)
+
+    def _drag_corner(self, event):
+        z = self._resize
+        want_w = z["w"] + (event.x_root - z["px"]) * z["sx"]
+        want_h = z["h"] + (event.y_root - z["py"]) * z["sy"]
+        # Follow the mouse along the diagonal, so the shape is kept.
+        factor = ((want_w * z["w"] + want_h * z["h"])
+                  / (z["w"] ** 2 + z["h"] ** 2))
+        self._set_font_size(round(z["font"] * factor))
+        # The opposite corner stays where it is.
+        r = self.root
+        x = z["x"] + (z["w"] - r.winfo_reqwidth() if z["sx"] < 0 else 0)
+        y = z["y"] + (z["h"] - r.winfo_reqheight() if z["sy"] < 0 else 0)
+        self._move_to(x, y)
 
     def open_tools(self, tab=None):
         if self.tools is None:
@@ -1223,30 +1533,10 @@ class DesktopClock:
                 r.deiconify()
             self._borderless = borderless
 
-        # Fonts
-        t_size, small = SIZES[c["size"]]
-        fg = c["text_color"]
-        self.time_label.config(font=(FONT, t_size, "bold"), fg=fg)
-        self.date_label.config(font=(FONT, small), fg=fg)
-        self.status_label.config(font=(FONT, small, "bold"), fg=fg)
-        self.alarm_label.config(font=(FONT, max(small - 1, 8)), fg=fg)
-        self.song_label.config(font=(FONT, max(small - 2, 8)), fg=fg)
-        for b in (self.btn_prev, self.btn_play, self.btn_next):
-            b.config(font=(SYMBOL_FONT, small + 2), fg=fg)
-
-        # Date line
-        if c["show_date"]:
-            self.date_label.grid()
-        else:
-            self.date_label.grid_remove()
-
         self._apply_background()
         self._apply_layer()
         self._update_text()
-        self._update_status()
-        self.update_next_alarm()
-        self.update_world_clocks()
-        self._update_media_bar(force=True)
+        self._apply_sizes()
 
     def _apply_background(self):
         c, r = self.cfg, self.root
@@ -1292,18 +1582,44 @@ class DesktopClock:
         elif self._hover:
             self._hover = False
 
+    def _grip_step(self):
+        """Show the corner handle only while the mouse is over the clock."""
+        r = self.root
+        px, py = r.winfo_pointerxy()
+        x, y = r.winfo_rootx(), r.winfo_rooty()
+        inside = (x <= px < x + r.winfo_width()
+                  and y <= py < y + r.winfo_height())
+        show = bool(self._resize or (inside and not self.cfg["locked"]))
+        if show != bool(self.grip.place_info()):
+            if show:
+                self.grip.place(relx=1.0, rely=1.0, anchor="se")
+                self.grip.lift()
+            else:
+                self.grip.place_forget()
+
+    def _move_to(self, x, y):
+        self.root.geometry(f"+{x}+{y}")
+        # Apply it now: Tk only queues the move, and _send_to_back()
+        # (SetWindowPos) would cancel it, leaving the clock at 0,0.
+        self.root.update_idletasks()
+
     def _place_initially(self):
         self.root.update_idletasks()
         x, y = self.cfg["x"], self.cfg["y"]
         if x is None or y is None:
             self._move_to_corner()
         else:
-            self.root.geometry(f"+{x}+{y}")
+            self._move_to(x, y)
 
     def _move_to_corner(self):
+        if self._mini:
+            self.cfg["fs_x"] = self.cfg["fs_y"] = None
+            self._place_mini()
+            save_settings(self.cfg)
+            return
         self.root.update_idletasks()
         x = self.root.winfo_screenwidth() - self.root.winfo_reqwidth() - 40
-        self.root.geometry(f"+{max(x, 0)}+40")
+        self._move_to(max(x, 0), 40)
         self._save_position()
 
     # ----------------------------------------------------------- layer
@@ -1315,13 +1631,14 @@ class DesktopClock:
             return self.root.winfo_id()
 
     def _apply_layer(self):
-        self.root.attributes("-topmost", self.cfg["layer"] == "top")
+        self.root.attributes("-topmost",
+                             self._mini or self.cfg["layer"] == "top")
         self._send_to_back()
 
     def _send_to_back(self):
         """Desktop mode: put the clock just above the desktop - not below
         it, which would hide it and make it unclickable."""
-        if self.cfg["layer"] != "desktop" or self._dragging:
+        if self.cfg["layer"] != "desktop" or self._dragging or self._mini:
             return
         if not IS_WIN:
             try:              # Linux: keep it below other windows
@@ -1342,7 +1659,117 @@ class DesktopClock:
         except Exception:
             log_error("send_to_back failed")
 
+    # ------------------------------- small clock over full-screen windows
+    def _find_fullscreen(self):
+        """The full-screen window the small clock belongs on, or None."""
+        front = user32.GetForegroundWindow()
+        if not front:
+            return self._fs_hwnd if is_fullscreen(self._fs_hwnd) else None
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(front, ctypes.byref(pid))
+        own = pid.value == os.getpid()
+        if not own and is_fullscreen(front):
+            return front
+        # Still show it after clicking the clock itself, or while working
+        # on another monitor with the video playing on this one.
+        if self._fs_hwnd and is_fullscreen(self._fs_hwnd) and (
+                own or user32.MonitorFromWindow(front, 2)
+                != user32.MonitorFromWindow(self._fs_hwnd, 2)):
+            return self._fs_hwnd
+        return None
+
+    def _fullscreen_step(self):
+        if not IS_WIN or self._dragging:
+            return
+        if time.monotonic() - self._fs_checked >= 0.4:
+            self._fs_checked = time.monotonic()
+            found = self._find_fullscreen() if self.cfg["fs_mini"] else None
+            # Two checks in a row, so passing effects don't trigger it.
+            self._fs_seen = self._fs_seen + 1 if found else 0
+            if found and (self._mini or self._fs_seen >= 2):
+                self._fs_hwnd = found
+                if not self._mini:
+                    self._set_mini(True)
+                else:          # stay above a video that raises itself
+                    user32.SetWindowPos(
+                        self._hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            elif not found and self._mini:
+                self._fs_hwnd = None
+                self._set_mini(False)
+        if self._mini:
+            self._place_mini()
+
+    def _set_mini(self, on):
+        if on:
+            self._save_position()       # so it returns to the same place
+        self._mini = on
+        self._apply_sizes()
+        self.root.update_idletasks()
+        if on:
+            self._place_mini()
+        else:
+            self._move_to(self.cfg["x"], self.cfg["y"])
+        self._apply_layer()
+
+    def _place_mini(self):
+        """Keep the small clock inside the full-screen monitor, also when
+        a timer line makes it wider."""
+        rects = monitor_rects(self._fs_hwnd)
+        if not rects:
+            return
+        left, top, right, bottom = rects[0]
+        w, h = self._outer_size()
+        x, y = self.cfg["fs_x"], self.cfg["fs_y"]
+        if x is None or not (left <= x < right and top <= y < bottom):
+            x, y = right - w - 16, top + 16
+        x = max(left, min(x, right - w))
+        y = max(top, min(y, bottom - h))
+        if (x, y) != self._position():
+            self._move_to(x, y)
+
+    def _reset_fullscreen_clock(self):
+        for key in ("fs_size", "fs_x", "fs_y"):
+            self.cfg[key] = DEFAULTS[key]
+        save_settings(self.cfg)
+        if self._mini:
+            self._apply_sizes()
+            self.root.update_idletasks()
+            self._place_mini()
+
     # ------------------------------------------------------------ drag
+    def _outer_size(self):
+        """Size on screen, including the border in normal-window mode."""
+        r = self.root
+        side = max(0, r.winfo_rootx() - r.winfo_x())
+        title = max(0, r.winfo_rooty() - r.winfo_y())
+        return (r.winfo_reqwidth() + 2 * side,
+                r.winfo_reqheight() + title + side)
+
+    def _snapped(self, x, y):
+        """Line up with the screen edges when close to them."""
+        if not self.cfg["snap"]:
+            return x, y
+        r = self.root
+        areas = [(0, 0, r.winfo_screenwidth(), r.winfo_screenheight())]
+        if IS_WIN:
+            areas = monitor_rects(self._hwnd()) or areas
+        if self._mini:
+            areas = areas[:1]           # no taskbar over a video
+        w, h = self._outer_size()
+        for left, top, right, bottom in reversed(areas):
+            if x + w > left and x < right:
+                for edge in (top, bottom - h):
+                    if abs(y - edge) <= SNAP:
+                        y = edge
+                        break
+            if y + h > top and y < bottom:
+                for edge in (left, right - w):
+                    if abs(x - edge) <= SNAP:
+                        x = edge
+                        break
+        return x, y
+
     def _position(self):
         m = re.match(r"\d+x\d+([+-]-?\d+)([+-]-?\d+)", self.root.geometry())
         if not m:
@@ -1355,21 +1782,38 @@ class DesktopClock:
         self._drag_dx = event.x_root - x
         self._drag_dy = event.y_root - y
         self._dragging = True
+        self._drag_from = (x, y, self.font_size())
+        corner = None if self.cfg["locked"] else \
+            self._corner_at(event.x_root, event.y_root)
+        if corner:
+            r = self.root
+            self._resize = {"sx": corner[0], "sy": corner[1],
+                            "px": event.x_root, "py": event.y_root,
+                            "x": x, "y": y, "w": r.winfo_width(),
+                            "h": r.winfo_height(), "font": self.font_size()}
 
     def _drag(self, event):
-        if self.cfg["locked"]:
+        if self.cfg["locked"] or not self._dragging:
+            return
+        if self._resize:
+            self._drag_corner(event)
             return
         x = event.x_root - self._drag_dx
         y = event.y_root - self._drag_dy
+        x, y = self._snapped(x, y)
         self.root.geometry(f"+{x}+{y}")
 
     def _end_drag(self, event):
         self._dragging = False
-        self._save_position()
+        self._resize = None
+        self.root.update_idletasks()
+        if self._drag_from != (*self._position(), self.font_size()):
+            self._save_position()      # not after a plain click
         self._send_to_back()
 
     def _save_position(self):
-        self.cfg["x"], self.cfg["y"] = self._position()
+        keys = ("fs_x", "fs_y") if self._mini else ("x", "y")
+        self.cfg[keys[0]], self.cfg[keys[1]] = self._position()
         save_settings(self.cfg)
 
     # ------------------------------------------------- timer & stopwatch
@@ -1426,6 +1870,105 @@ class DesktopClock:
     def sw_reset(self):
         self.sw.update(running=False, elapsed=0.0, laps=[])
 
+    # ---------------------------------------------------------- pomodoro
+    def pomo_left(self):
+        p = self.pomo
+        if p["running"]:
+            return max(0.0, p["end"] - time.monotonic())
+        return p["remaining"]
+
+    def _pomo_minutes(self, phase):
+        return self.cfg["pomo_" + phase]
+
+    def _pomo_begin(self, phase):
+        p = self.pomo
+        p["phase"] = phase
+        p["total"] = p["remaining"] = self._pomo_minutes(phase) * 60.0
+        p["end"] = time.monotonic() + p["remaining"]
+        p["running"] = True
+
+    def pomo_toggle(self):
+        p = self.pomo
+        if p["phase"] is None:
+            self._pomo_begin("focus")
+        elif p["running"]:
+            p["remaining"] = self.pomo_left()
+            p["running"] = False
+        else:
+            p["end"] = time.monotonic() + p["remaining"]
+            p["running"] = True
+
+    def _pomo_record(self, finished):
+        """Add the focus time that just ended to today's total."""
+        p = self.pomo
+        if p["phase"] != "focus":
+            return
+        seconds = int(p["total"] - self.pomo_left())
+        log = self.cfg["pomo_log"]
+        day = log.setdefault(dt.date.today().isoformat(),
+                             {"sessions": 0, "seconds": 0})
+        day["seconds"] += seconds
+        day["sessions"] += 1 if finished else 0
+        for old in sorted(log)[:-90]:         # keep the last 90 days
+            del log[old]
+        save_settings(self.cfg)
+
+    def _pomo_next(self, finished):
+        p = self.pomo
+        self._pomo_record(finished)
+        if p["phase"] == "focus":
+            if finished:
+                p["done"] += 1
+            long_break = finished and p["done"] % 4 == 0
+            self._pomo_begin("long" if long_break else "break")
+        else:
+            self._pomo_begin("focus")
+
+    def pomo_skip(self):
+        if self.pomo["phase"]:
+            self._pomo_next(finished=False)
+
+    def pomo_stop(self):
+        if self.pomo["phase"]:
+            self._pomo_record(finished=False)
+        self.pomo.update(phase=None, running=False, remaining=0.0, done=0)
+
+    def _check_pomo(self):
+        """Move on to the break / next session with a beep. No popup, so
+        it never takes the keyboard away from what you're doing."""
+        p = self.pomo
+        if p["running"] and time.monotonic() >= p["end"]:
+            self._pomo_next(finished=True)
+            play_alert()
+
+    def pomo_today(self):
+        """(finished sessions, focused seconds) today, including now."""
+        day = self.cfg["pomo_log"].get(dt.date.today().isoformat(), {})
+        seconds = day.get("seconds", 0)
+        if self.pomo["phase"] == "focus":
+            seconds += int(self.pomo["total"] - self.pomo_left())
+        return day.get("sessions", 0), seconds
+
+    # ---------------------------------------------------- exam countdown
+    def next_countdown(self):
+        """(date, name) of the nearest exam that hasn't passed, or None."""
+        today = dt.date.today()
+        coming = [(parse_date(c["date"]), c["name"])
+                  for c in self.cfg["countdowns"]]
+        return min((c for c in coming if c[0] >= today), default=None)
+
+    def update_countdown(self):
+        item = self.next_countdown() if (self.cfg["show_countdown"]
+                                         and self._fits("countdown")) else None
+        if not item:
+            self.count_label.grid_remove()
+            return
+        name = item[1] if len(item[1]) <= 28 else item[1][:27] + "…"
+        text = f"{name}: {days_left_text(item[0])}"
+        if self.count_label.cget("text") != text:
+            self.count_label.config(text=text)
+        self.count_label.grid()
+
     # ------------------------------------------------------------ alarms
     def _check_alarms(self):
         now = time.localtime()
@@ -1476,7 +2019,8 @@ class DesktopClock:
         return best
 
     def update_next_alarm(self):
-        info = self.next_alarm() if self.cfg["show_next_alarm"] else None
+        info = self.next_alarm() if (self.cfg["show_next_alarm"]
+                                     and self._fits("alarm")) else None
         if not info:
             self.alarm_label.grid_remove()
             return
@@ -1539,6 +2083,11 @@ class DesktopClock:
 
     def _update_status(self):
         parts = []
+        phase = self.pomo["phase"]
+        if phase:
+            parts.append(("Focus " if phase == "focus" else "Break ")
+                         + fmt_countdown(self.pomo_left())
+                         + ("" if self.pomo["running"] else " (paused)"))
         t = self.timer
         if t["running"] or t["remaining"] > 0:
             parts.append("Timer " + fmt_countdown(self.timer_left())
@@ -1547,7 +2096,8 @@ class DesktopClock:
         if self.sw["running"] or sw > 0:
             parts.append("Stopwatch " + fmt_duration(sw)
                          + ("" if self.sw["running"] else " (paused)"))
-        text = "    ".join(parts)
+        # Small clock: one per line, so it stays narrow.
+        text = ("\n" if self.font_size() < 22 else "    ").join(parts)
         if self.cfg["show_status"] and parts:
             if self.status_label.cget("text") != text:
                 self.status_label.config(text=text)
@@ -1559,7 +2109,8 @@ class DesktopClock:
         mode = self.cfg["music_bar"]
         info = self.media.info
         has_song = bool(info and (info["title"] or info["artist"]))
-        show = mode == "always" or (mode == "auto" and has_song)
+        show = self._fits("music") and (
+            mode == "always" or (mode == "auto" and has_song))
         if not show:
             self.media_frame.grid_remove()
             return
@@ -1585,6 +2136,7 @@ class DesktopClock:
             self._update_text()
             self._check_alarms()
             self.update_next_alarm()
+            self.update_countdown()
             self.update_world_clocks()
             self._send_to_back()
         except Exception:
@@ -1596,9 +2148,12 @@ class DesktopClock:
     def _fast_loop(self):
         try:
             self._check_timer()
+            self._check_pomo()
             self._update_status()
             self._update_media_bar()
             self._hover_step()
+            self._grip_step()
+            self._fullscreen_step()
             if self.tools:
                 self.tools.update_displays()
         except Exception:
@@ -1607,7 +2162,9 @@ class DesktopClock:
 
     # ------------------------------------------------------------- exit
     def quit(self):
-        self._save_position()
+        self.pomo_stop()          # counts the unfinished session's minutes
+        if not self._mini:        # the small clock's place is saved on drag
+            self._save_position()
         self.sound.stop()
         self.root.destroy()
 
@@ -1778,6 +2335,8 @@ class ToolsWindow:
         self._world_refreshed = 0.0
         self._build_timer()
         self._build_stopwatch()
+        self._build_pomodoro()
+        self._build_countdown()
         self._build_alarms()
         self._build_world()
         self._shown_laps = -1
@@ -1913,6 +2472,130 @@ class ToolsWindow:
             prev = total
         for row in reversed(rows):           # newest lap on top
             self.laps.insert("", "end", values=row)
+
+    # --------------------------------------------------------- pomodoro
+    def _build_pomodoro(self):
+        f = ttk.Frame(self.nb, padding=16)
+        self.nb.add(f, text="Pomodoro")
+        self.tabs["pomodoro"] = f
+
+        self.p_phase = ttk.Label(f, font=(FONT, 14), anchor="center")
+        self.p_phase.pack(fill="x")
+        self.p_display = ttk.Label(f, font=(FONT, 40, "bold"),
+                                   anchor="center")
+        self.p_display.pack(fill="x", pady=(0, 12))
+
+        controls = ttk.Frame(f)
+        controls.pack(pady=6)
+        self.p_start_btn = ttk.Button(controls, width=10,
+                                      command=self._pomo_start_pause)
+        self.p_start_btn.pack(side="left", padx=4)
+        ttk.Button(controls, text="Skip", width=10,
+                   command=self.app.pomo_skip).pack(side="left", padx=4)
+        ttk.Button(controls, text="Stop", width=10,
+                   command=self.app.pomo_stop).pack(side="left", padx=4)
+
+        lengths = ttk.LabelFrame(f, text="Minutes", padding=10)
+        lengths.pack(pady=14)
+        self.p_spins = {}
+        for key, label, hi in (("focus", "Focus", 180), ("break", "Break", 60),
+                               ("long", "Long break", 120)):
+            ttk.Label(lengths, text=label).pack(side="left", padx=(8, 4))
+            sp = self._spin(lengths, 1, hi, self.app.cfg["pomo_" + key])
+            sp.config(command=self._save_pomo_lengths)
+            sp.bind("<FocusOut>", lambda e: self._save_pomo_lengths())
+            self.p_spins[key] = (sp, hi)
+        ttk.Label(f, text="The long break comes after every 4th session. "
+                          "New lengths apply from the next session.",
+                  wraplength=380, justify="center").pack()
+        self.p_today = ttk.Label(f, font=(FONT, 12), anchor="center")
+        self.p_today.pack(fill="x", pady=(14, 0))
+
+    def _save_pomo_lengths(self):
+        for key, (sp, hi) in self.p_spins.items():
+            self.app.cfg["pomo_" + key] = max(1, self._int(sp, hi))
+        save_settings(self.app.cfg)
+
+    def _pomo_start_pause(self):
+        self._save_pomo_lengths()
+        self.app.pomo_toggle()
+
+    def _refresh_pomo(self):
+        app, p = self.app, self.app.pomo
+        names = {None: "Ready", "focus": "Focus", "break": "Break",
+                 "long": "Long break"}
+        self.p_phase.config(text=names[p["phase"]])
+        self.p_display.config(text=fmt_countdown(
+            app.pomo_left() if p["phase"] else app.cfg["pomo_focus"] * 60))
+        self.p_start_btn.config(text="Pause" if p["running"] else
+                                "Resume" if p["phase"] else "Start")
+        sessions, seconds = app.pomo_today()
+        h, m = divmod(seconds // 60, 60)
+        self.p_today.config(
+            text=f"Today: {sessions} session{'' if sessions == 1 else 's'}"
+                 f",  {f'{h} h ' if h else ''}{m} min of focus")
+
+    # --------------------------------------------------- exam countdown
+    def _build_countdown(self):
+        f = ttk.Frame(self.nb, padding=16)
+        self.nb.add(f, text="Exams")
+        self.tabs["countdown"] = f
+        self.exam_list = ttk.Treeview(f, columns=("name", "date", "left"),
+                                      show="headings", height=10,
+                                      selectmode="browse")
+        for col, title, w in (("name", "Name", 170), ("date", "Date", 120),
+                              ("left", "Left", 90)):
+            self.exam_list.heading(col, text=title)
+            self.exam_list.column(col, width=w,
+                                  anchor="w" if col == "name" else "center")
+        self.exam_list.pack(fill="both", expand=True)
+        self.exam_list.bind("<Double-Button-1>", lambda e: self._edit_exam())
+        ttk.Label(f, text="The nearest date is shown on the clock.").pack(
+            pady=(8, 0))
+        buttons = ttk.Frame(f)
+        buttons.pack(pady=(10, 0))
+        for text, cmd in (("Add", self._add_exam), ("Edit", self._edit_exam),
+                          ("Delete", self._delete_exam)):
+            ttk.Button(buttons, text=text, width=9, command=cmd).pack(
+                side="left", padx=3)
+        self._exam_day = None
+        self.refresh_exams()
+
+    def refresh_exams(self):
+        self._exam_day = dt.date.today()
+        self.exam_list.delete(*self.exam_list.get_children())
+        for i, c in enumerate(self.app.cfg["countdowns"]):
+            day = parse_date(c["date"])
+            self.exam_list.insert("", "end", iid=str(i), values=(
+                c["name"], day.strftime("%d %b %Y"), days_left_text(day)))
+
+    def _save_exams(self):
+        self.app.cfg["countdowns"].sort(key=lambda c: c["date"])
+        save_settings(self.app.cfg)
+        self.refresh_exams()
+        self.app.update_countdown()
+
+    def _add_exam(self):
+        result = ExamDialog(self.win).result
+        if result:
+            self.app.cfg["countdowns"].append(result)
+            self._save_exams()
+
+    def _edit_exam(self):
+        sel = self.exam_list.selection()
+        if not sel:
+            return
+        item = self.app.cfg["countdowns"][int(sel[0])]
+        result = ExamDialog(self.win, item).result
+        if result:
+            item.update(result)
+            self._save_exams()
+
+    def _delete_exam(self):
+        sel = self.exam_list.selection()
+        if sel:
+            del self.app.cfg["countdowns"][int(sel[0])]
+            self._save_exams()
 
     # ----------------------------------------------------------- alarms
     def _build_alarms(self):
@@ -2114,10 +2797,86 @@ class ToolsWindow:
             text="Pause" if app.sw["running"]
             else ("Resume" if app.sw["elapsed"] > 0 else "Start"))
         self._refresh_laps()
+        self._refresh_pomo()
+        if self._exam_day != dt.date.today():      # past midnight
+            self.refresh_exams()
         if (self.nb.select() == str(self.tabs["world"])
                 and time.time() - self._world_refreshed >= 1):
             self._world_refreshed = time.time()
             self.refresh_world()
+
+
+class ExamDialog:
+    """Name and date of one exam. Sets .result (or None)."""
+
+    MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    def __init__(self, parent, exam=None):
+        self.result = None
+        day = parse_date(exam["date"]) if exam else \
+            dt.date.today() + dt.timedelta(days=30)
+
+        d = self.d = tk.Toplevel(parent)
+        d.title("Exam countdown")
+        d.resizable(False, False)
+        d.transient(parent)
+        body = ttk.Frame(d, padding=16)
+        body.pack(fill="both", expand=True)
+
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(0, 10))
+        ttk.Label(row, text="Name:").pack(side="left", padx=(0, 8))
+        self.name = ttk.Entry(row, width=28)
+        self.name.insert(0, exam["name"] if exam else "")
+        self.name.pack(side="left", fill="x", expand=True)
+
+        row = ttk.Frame(body)
+        row.pack(pady=(0, 4))
+        ttk.Label(row, text="Date:").pack(side="left", padx=(0, 8))
+        self.day = ttk.Spinbox(row, from_=1, to=31, width=3, wrap=True,
+                               justify="center", font=(FONT, 12))
+        self.day.set(day.day)
+        self.month = ttk.Combobox(row, values=self.MONTHS, width=5,
+                                  state="readonly", font=(FONT, 12))
+        self.month.current(day.month - 1)
+        self.year = ttk.Spinbox(row, from_=2020, to=2100, width=5,
+                                justify="center", font=(FONT, 12))
+        self.year.set(day.year)
+        for w in (self.day, self.month, self.year):
+            w.pack(side="left", padx=2)
+        self.error = ttk.Label(body, foreground="#a33")
+        self.error.pack(pady=(0, 6))
+
+        buttons = ttk.Frame(body)
+        buttons.pack()
+        ttk.Button(buttons, text="Save", width=10,
+                   command=self._save).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Cancel", width=10,
+                   command=d.destroy).pack(side="left", padx=4)
+        d.bind("<Return>", lambda e: self._save())
+        d.bind("<Escape>", lambda e: d.destroy())
+
+        d.update_idletasks()
+        d.geometry(f"+{parent.winfo_rootx() + 30}+{parent.winfo_rooty() + 30}")
+        try:      # Linux: a window must be visible before grabbing
+            d.wait_visibility()
+            d.grab_set()
+        except tk.TclError:
+            pass
+        self.name.focus_set()
+        d.wait_window()
+
+    def _save(self):
+        try:
+            day = dt.date(int(self.year.get()), self.month.current() + 1,
+                          int(self.day.get()))
+        except ValueError:
+            self.error.config(text="That date doesn't exist.")
+            return
+        self.result = {"name": self.name.get().strip() or "Exam",
+                       "date": day.isoformat()}
+        self.d.destroy()
 
 
 class WorldClockDialog:

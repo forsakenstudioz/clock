@@ -27,11 +27,15 @@ world clocks and music controls.
 
 ## Features
 
-- **Clock**: 12 or 24 hour, seconds and date on or off, four sizes
+- **Clock**: 12 or 24 hour, seconds and date on or off
+- **Any size**: drag a corner and everything scales with it; when it gets very small, only the time is left
 - **Looks**: floating borderless widget or normal window; solid, semi-transparent or fully transparent background; your own colours
-- **Placement**: always on top, normal, or stay on the desktop behind your apps
+- **Placement**: always on top, normal, or stay on the desktop behind your apps; snaps to the screen edges
+- **Small clock over full-screen videos** (Windows): appears by itself with your timer and exam countdown, and remembers its own size and place
 - **Timer**: with quick presets
 - **Stopwatch**: with laps
+- **Pomodoro**: focus sessions and breaks, with a daily total
+- **Exam countdown**: shows the days left until your next exam
 - **Alarms**: repeat on chosen days, snooze, auto-stop, auto-snooze, and a choice of sound (beep, Windows tone, or your own .wav/.mp3)
 - **Next alarm** shown under the clock
 - **World clocks**: add any city or time zone, with your own names
@@ -41,8 +45,9 @@ world clocks and music controls.
 ## How to use
 
 - **Right-click** the clock for all settings.
-- **Double-click** it to open Timer, Stopwatch, Alarms and World clocks.
-- **Drag** it anywhere. Use **Ctrl + mouse wheel** to resize it.
+- **Double-click** it to open Timer, Stopwatch, Pomodoro, Exams, Alarms and World clocks.
+- **Drag** it anywhere. Drag a **corner** (or use **Ctrl + mouse wheel**) to resize it.
+- To turn the small full-screen clock off: right-click → **Window** → **Small clock over full-screen videos**. A few games that take over the whole screen can still hide it.
 
 Settings, alarms and the error log are saved in the `data` folder inside the
 installation folder. With the Linux AppImage, they're saved in a `DesktopClock-data` folder next to the AppImage file.
