@@ -629,6 +629,20 @@ def startup_enabled():
         return False
 
 
+def startup_target_exists():
+    """Does the autostart entry point at files that still exist?"""
+    if not IS_WIN:
+        return False               # always rewritten on Linux
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            command = str(winreg.QueryValueEx(key, APP_NAME)[0])
+    except OSError:
+        return False
+    paths = re.findall(r'"([^"]+)"', command)
+    return bool(paths) and all(os.path.exists(p) for p in paths)
+
+
 def set_startup(enabled):
     if not IS_WIN:
         return _linux_set_startup(enabled)
@@ -1213,6 +1227,23 @@ class AppWatcher(threading.Thread):
 
 
 # ------------------------------------------------------------------- clock
+class ClockMenu(tk.Menu):
+    """A menu whose commands run after it has closed. On Windows Tk runs
+    them while the menu is still open, and replacing the clock's labels
+    at that moment crashes the whole app."""
+
+    def __init__(self, parent, run_later):
+        super().__init__(parent, tearoff=0)
+        self._run_later = run_later
+
+    def add(self, itemType, cnf={}, **kw):
+        options = {**cnf, **kw}
+        command = options.get("command")
+        if command:
+            options["command"] = lambda: self._run_later(command)
+        super().add(itemType, options)
+
+
 class DesktopClock:
     def __init__(self):
         if IS_WIN:
@@ -1229,6 +1260,8 @@ class DesktopClock:
         self._hover = False
         self._hover_until = 0.0
         self._resize = None       # details of a corner drag in progress
+        self._menu_open = False
+        self._menu_commands = []  # chosen in the menu, run once it closes
         self._mini = False        # small clock over a full-screen window
         self._fs_hwnd = None      # that full-screen window
         self._fs_seen = 0
@@ -1278,8 +1311,9 @@ class DesktopClock:
         self.apply_settings()
         self._place_initially()
 
-        # Keep the registry entry pointing at the current file/exe.
-        if startup_enabled():
+        # Repair the autostart entry if the app was moved. An entry that
+        # still works is left alone: it may belong to another copy.
+        if startup_enabled() and not startup_target_exists():
             set_startup(True)
         self.v_startup.set(startup_enabled())
 
@@ -1428,6 +1462,8 @@ class DesktopClock:
     # ------------------------------------------------------ running apps
     def update_apps(self, force=False):
         """One "name ✕" per running app, wrapped to the clock's width."""
+        if self._menu_open:
+            return                 # _menu_closed() catches up
         from tkinter import font as tkfont
         hidden = {h["key"] for h in self.cfg["hidden_apps"]}
         apps = [a for a in self.apps.apps if a["key"] not in hidden]
@@ -1505,10 +1541,7 @@ class DesktopClock:
                       command=lambda: self._close_app(key))
         m.add_command(label=f"Don't show {name} here",
                       command=lambda: self._hide_app(key, name))
-        try:
-            m.tk_popup(event.x_root, event.y_root)
-        finally:
-            m.grab_release()
+        self._popup(m, event)
         return "break"
 
     def _hide_app(self, key, name):
@@ -1543,14 +1576,14 @@ class DesktopClock:
         self.v_world = tk.BooleanVar(value=c["show_world"])
         self.v_apps = tk.BooleanVar(value=c["show_apps"])
         self.v_apps_bg = tk.BooleanVar(value=c["apps_background"])
-        self.app_menu = tk.Menu(self.root, tearoff=0)
+        self.app_menu = ClockMenu(self.root, self._after_menu)
         self.v_ring = tk.IntVar(value=c["ring_seconds"])
         self.v_after = tk.StringVar(value=c["after_ring"])
         self.v_escalate = tk.BooleanVar(value=c["escalate"])
         self.v_sound = tk.StringVar(value=c["sound"])
         self.v_startup = tk.BooleanVar(value=False)
 
-        m = tk.Menu(self.root, tearoff=0)
+        m = ClockMenu(self.root, self._after_menu)
         ch = self._on_menu_change
 
         m.add_command(label="Timer...",
@@ -1566,7 +1599,7 @@ class DesktopClock:
         m.add_command(label="World clocks...",
                       command=lambda: self.open_tools("world"))
 
-        al = tk.Menu(m, tearoff=0)
+        al = ClockMenu(m, self._after_menu)
         for secs, text in ((30, "30 seconds"), (60, "1 minute"),
                            (120, "2 minutes"), (300, "5 minutes")):
             al.add_radiobutton(label=f"Ring for {text}, then auto-stop",
@@ -1596,7 +1629,7 @@ class DesktopClock:
         al.add_command(label="Test sound", command=self._test_sound)
         m.add_cascade(label="Alarm settings", menu=al)
 
-        music = tk.Menu(m, tearoff=0)
+        music = ClockMenu(m, self._after_menu)
         music.add_command(label="Play / Pause",
                           command=lambda: self.media_button("play"))
         music.add_command(label="Next track",
@@ -1623,7 +1656,7 @@ class DesktopClock:
         m.add_checkbutton(label="Show world clocks on clock",
                           variable=self.v_world, command=ch)
         if IS_WIN:
-            apps = tk.Menu(m, tearoff=0)
+            apps = ClockMenu(m, self._after_menu)
             apps.add_checkbutton(label="Show running apps on clock",
                                  variable=self.v_apps, command=ch)
             apps.add_checkbutton(label="Include apps without a window "
@@ -1635,7 +1668,7 @@ class DesktopClock:
             m.add_cascade(label="Running apps", menu=apps)
         m.add_separator()
 
-        view = tk.Menu(m, tearoff=0)
+        view = ClockMenu(m, self._after_menu)
         view.add_radiobutton(label="Floating widget (no border)",
                              variable=self.v_mode, value="widget",
                              command=ch)
@@ -1666,7 +1699,7 @@ class DesktopClock:
                              variable=self.v_snap, command=ch)
         m.add_cascade(label="Window", menu=view)
 
-        fmt = tk.Menu(m, tearoff=0)
+        fmt = ClockMenu(m, self._after_menu)
         fmt.add_checkbutton(label="24-hour format", variable=self.v_24,
                             command=ch)
         fmt.add_checkbutton(label="Show seconds", variable=self.v_sec,
@@ -1675,7 +1708,7 @@ class DesktopClock:
                             command=ch)
         m.add_cascade(label="Time format", menu=fmt)
 
-        bg = tk.Menu(m, tearoff=0)
+        bg = ClockMenu(m, self._after_menu)
         bg.add_radiobutton(label="Solid", variable=self.v_bg,
                            value="solid", command=ch)
         bg.add_radiobutton(label="Semi-transparent", variable=self.v_bg,
@@ -1692,7 +1725,7 @@ class DesktopClock:
                                command=ch)
         m.add_cascade(label="Background", menu=bg)
 
-        colours = tk.Menu(m, tearoff=0)
+        colours = ClockMenu(m, self._after_menu)
         colours.add_command(label="Text colour...",
                             command=lambda: self._pick_colour("text_color"))
         colours.add_command(label="Background colour...",
@@ -1701,7 +1734,7 @@ class DesktopClock:
                             command=self._reset_colours)
         m.add_cascade(label="Colours", menu=colours)
 
-        size = tk.Menu(m, tearoff=0)
+        size = ClockMenu(m, self._after_menu)
         for name in SIZE_ORDER:
             size.add_radiobutton(label=name.capitalize(),
                                  variable=self.v_size, value=name,
@@ -1722,10 +1755,38 @@ class DesktopClock:
         self.menu = m
 
     def _show_menu(self, event):
+        self._popup(self.menu, event)
+
+    def _popup(self, menu, event):
+        """Open a menu once the click has been handled. Opened from inside
+        the click event, Tk 9 leaves it on screen after a choice."""
+        x, y = event.x_root, event.y_root
+        self.root.after(1, lambda: self._open_menu(menu, x, y))
+
+    def _open_menu(self, menu, x, y):
+        if self._menu_open:
+            return
+        self._menu_open = True
         try:
-            self.menu.tk_popup(event.x_root, event.y_root)
+            menu.tk_popup(x, y)    # on Windows: returns when it closes
         finally:
-            self.menu.grab_release()
+            menu.grab_release()
+            self._menu_open = False
+            self.root.after(1, self._menu_closed)
+
+    def _after_menu(self, command):
+        """Run a menu command, but not while the menu is still open."""
+        self._menu_commands.append(command)
+        if not self._menu_open:
+            self.root.after(1, self._menu_closed)
+
+    def _menu_closed(self):
+        if self._menu_open:        # opened again already: wait for that
+            return
+        self.update_apps(force=True)
+        commands, self._menu_commands = self._menu_commands, []
+        for command in commands:
+            command()
 
     def _on_menu_change(self):
         c = self.cfg
@@ -1754,8 +1815,8 @@ class DesktopClock:
         c["after_ring"] = self.v_after.get()
         c["escalate"] = self.v_escalate.get()
         c["sound"] = self.v_sound.get()
+        save_settings(c)           # first, so the choice is never lost
         self.apply_settings()
-        save_settings(c)
         if self.tools:
             self.tools.refresh_alarms()   # 12/24h display may change
             self.tools.refresh_world()

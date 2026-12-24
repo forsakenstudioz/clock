@@ -4,7 +4,7 @@
 
 #define MyAppName "Desktop Clock"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 #define MyAppExe "DesktopClock.exe"
 
