@@ -40,6 +40,7 @@ world clocks and music controls.
 - **Next alarm** shown under the clock
 - **World clocks**: add any city or time zone, with your own names
 - **Music controls**: shows the song that's playing (Spotify, YouTube, VLC…) with previous, play/pause and next buttons
+- **Running apps** (Windows): lists your open and background apps under the clock; click the **✕** next to one to close it
 - **Start with Windows** / **Start when I log in** (Linux)
 
 ## How to use

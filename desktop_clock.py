@@ -48,7 +48,7 @@ SNAP = 14                       # how close to a screen edge it snaps
 SMALL_TEXT = [(9, 6), (14, 8), (22, 10), (36, 12), (56, 16), (84, 22),
               (200, 50)]
 # When the clock gets small, extras disappear below these time sizes.
-HIDE_BELOW = {"music": 18, "world": 15, "alarm": 15, "date": 12,
+HIDE_BELOW = {"apps": 18, "music": 18, "world": 15, "alarm": 15, "date": 12,
               "countdown": 11}
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -88,6 +88,30 @@ if IS_WIN:
                                        ctypes.POINTER(MONITORINFO)]
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
                                     wintypes.WPARAM, wintypes.LPARAM]
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                     wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                      ctypes.c_int]
+    dwmapi = ctypes.windll.dwmapi
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+
+    # Own copy of kernel32, so these types don't affect other code.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                     wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD)]
+    kernel32.K32EnumProcesses.argtypes = [
+        ctypes.POINTER(wintypes.DWORD), wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD)]
+    kernel32.ProcessIdToSessionId.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
 HWND_TOPMOST = -1
 GW_HWNDPREV = 3
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
@@ -133,6 +157,9 @@ DEFAULTS = {
     "sound_file": "",
     "show_world": True,        # world clocks under the main clock
     "world_clocks": [],        # {"zone": "Europe/London", "name": "London"}
+    "show_apps": True,         # running apps with a close button (Windows)
+    "apps_background": True,   # also apps without a window (Discord...)
+    "hidden_apps": [],         # {"key", "name"} not shown in that line
 }
 
 # Popular cities shown first when adding a world clock: (city, country, zone)
@@ -480,6 +507,11 @@ def clean_new_settings(cfg):
     cfg["countdowns"] = [{"name": str(c.get("name") or "Exam"),
                           "date": c["date"]} for c in items
                          if isinstance(c, dict) and parse_date(c.get("date"))]
+    hidden = cfg["hidden_apps"] if isinstance(cfg["hidden_apps"], list) else []
+    cfg["hidden_apps"] = [{"key": str(h["key"]),
+                           "name": str(h.get("name") or h["key"])}
+                          for h in hidden if isinstance(h, dict)
+                          and h.get("key")]
     log = cfg["pomo_log"] if isinstance(cfg["pomo_log"], dict) else {}
     cfg["pomo_log"] = {
         day: v for day, v in log.items()
@@ -927,6 +959,259 @@ class MediaWatcher(threading.Thread):
             await asyncio.sleep(0.7)
 
 
+# ----------------------------------------------------------- running apps
+BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+            "opera.exe", "vivaldi.exe"}
+APP_NAMES = {"chrome.exe": "Chrome", "msedge.exe": "Edge",
+             "explorer.exe": "File Explorer",
+             "windowsterminal.exe": "Terminal",
+             "telegram.exe": "Telegram", "code.exe": "VS Code"}
+# Drivers and parts of Windows: never listed as background apps.
+NOT_BACKGROUND = re.compile(
+    r"\\(windows|razer|nvidia corporation|lenovo|clicktorun"
+    r"|windowsapps\\(microsoft\.|microsoftwindows\.|advancedmicrodevices)[^\\]*)"
+    r"\\", re.I)
+CLOSE_GRACE = 4           # seconds an app gets to exit by itself...
+CLOSE_GRACE_BROWSER = 12  # ...browsers may still be saving the session
+WM_CLOSE = 0x0010
+
+
+def app_path_key(path):
+    """A path without version numbers, so it survives app updates:
+    ...\\Discord\\app-1.0.9\\Discord.exe -> ...\\discord\\*\\discord.exe"""
+    return "\\".join("*" if re.search(r"\d+\.\d+", part) else part
+                     for part in path.lower().split("\\"))
+
+
+def tray_app_keys():
+    """Programs that Windows remembers having a tray icon."""
+    import winreg
+    keys = set()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Control Panel\NotifyIconSettings") as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as k:
+                        path = winreg.QueryValueEx(k, "ExecutablePath")[0]
+                except OSError:
+                    continue
+                # Known folders are stored as {GUID}\...: drop that part.
+                keys.add(app_path_key(re.sub(r"^\{[^}]*\}", "", str(path))))
+    except OSError:
+        pass                      # Windows 10 doesn't have this list
+    return tuple(k for k in keys if k)
+
+
+def process_path(pid):
+    handle = kernel32.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf,
+                                                 ctypes.byref(size))
+        return buf.value if ok else ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def own_session_pids():
+    """Processes of the person who is logged in here."""
+    pids = (wintypes.DWORD * 8192)()
+    used = wintypes.DWORD()
+    if not kernel32.K32EnumProcesses(pids, ctypes.sizeof(pids),
+                                     ctypes.byref(used)):
+        return []
+    mine, other = wintypes.DWORD(), wintypes.DWORD()
+    kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(mine))
+    return [pid for pid in pids[:used.value // 4]
+            if pid and kernel32.ProcessIdToSessionId(pid, ctypes.byref(other))
+            and other.value == mine.value]
+
+
+_app_names = {}
+
+
+def app_name(path):
+    """Friendly name of a program, e.g. 'Discord'."""
+    if path in _app_names:
+        return _app_names[path]
+    exe = os.path.basename(path)
+    name = APP_NAMES.get(exe.lower(), "")
+    if not name:
+        try:
+            ver = ctypes.windll.version
+            size = ver.GetFileVersionInfoSizeW(path, None)
+            data = ctypes.create_string_buffer(size)
+            ptr, n = ctypes.c_void_p(), ctypes.c_uint()
+            if size and ver.GetFileVersionInfoW(path, 0, size, data) and \
+                    ver.VerQueryValueW(data, r"\VarFileInfo\Translation",
+                                       ctypes.byref(ptr), ctypes.byref(n)) \
+                    and n.value >= 4:
+                lang = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ushort))
+                key = (rf"\StringFileInfo\{lang[0]:04x}{lang[1]:04x}"
+                       r"\FileDescription")
+                if ver.VerQueryValueW(data, key, ctypes.byref(ptr),
+                                      ctypes.byref(n)) and n.value:
+                    name = ctypes.wstring_at(ptr).strip()
+        except (OSError, ValueError):
+            pass
+    _app_names[path] = name or os.path.splitext(exe)[0]
+    return _app_names[path]
+
+
+def app_windows():
+    """(hwnd, title, class) of every window that has a taskbar button."""
+    found = []
+
+    def check(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        style = user32.GetWindowLongW(hwnd, -20)
+        if not style & 0x40000 and (        # WS_EX_APPWINDOW
+                style & 0x08000080          # tool window / never active
+                or user32.GetWindow(hwnd, 4)):         # has an owner
+            return True
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, 256)
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, cls, 64)
+        if not title.value or cls.value in NOT_FULLSCREEN:
+            return True
+        cloaked = wintypes.DWORD()
+        dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
+        # Hidden by Windows: a suspended Store app - or, for a normal
+        # program, a window on another virtual desktop (2), which counts.
+        if cloaked.value and (cloaked.value != 2 or cls.value
+                              == "ApplicationFrameWindow"):
+            return True
+        found.append((hwnd, title.value, cls.value))
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(check), 0)
+    return found
+
+
+def running_apps(background=True):
+    """Open apps, then apps that only run in the background. Each is
+    {"key", "name", "hwnds", "pids", "background"}; pids are only filled
+    in for apps that may be ended when closing the window isn't enough."""
+    apps = {}
+    for hwnd, title, cls in app_windows():
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            continue
+        path = process_path(pid.value)
+        if cls == "ApplicationFrameWindow" or not path:
+            # Store apps share one host process: tell them apart by title.
+            key, name = "title:" + title, title
+        else:
+            key, name = app_path_key(path), app_name(path)
+        app = apps.setdefault(key, {"key": key, "name": name, "hwnds": [],
+                                    "pids": [], "background": False})
+        app["hwnds"].append(hwnd)
+    if background:
+        tray = tray_app_keys()
+        for pid in own_session_pids():
+            path = process_path(pid)
+            if pid == os.getpid() or not path or NOT_BACKGROUND.search(path):
+                continue
+            key = app_path_key(path)
+            if not (os.path.basename(key) in BROWSERS or key.endswith(tray)):
+                continue
+            app = apps.setdefault(key, {
+                "key": key, "name": app_name(path), "hwnds": [],
+                "pids": [], "background": True})
+            app["pids"].append(pid)
+    return sorted(apps.values(),
+                  key=lambda a: (a["background"], a["name"].lower()))
+
+
+def end_process(pid, key):
+    """End a process, if it still is the program we think it is."""
+    if app_path_key(process_path(pid)) != key:
+        return True
+    handle = kernel32.OpenProcess(0x0001, False, pid)    # TERMINATE
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.TerminateProcess(handle, 0))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def close_app(key):
+    """Close one app completely. Its windows are asked to close, so it
+    can still offer to save your work. It's only ended by force when no
+    window is left and it keeps running in the background."""
+    def find():
+        return next((a for a in running_apps() if a["key"] == key), None)
+
+    app = find()
+    if app and app["hwnds"]:
+        for hwnd in app["hwnds"]:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        grace = (CLOSE_GRACE_BROWSER if os.path.basename(key) in BROWSERS
+                 else CLOSE_GRACE)
+        until = time.monotonic() + grace
+        while time.monotonic() < until:
+            time.sleep(0.3)
+            app = find()
+            if not app:
+                return
+        if app["hwnds"]:
+            return              # asking to save, or it refused: leave it
+    if app:
+        for pid in app["pids"]:
+            end_process(pid, key)
+
+
+class AppWatcher(threading.Thread):
+    """Keeps the list of running apps up to date in the background."""
+
+    def __init__(self, cfg):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.apps = []
+        self.closing = set()       # keys of apps being closed right now
+        self._wake = threading.Event()
+
+    def refresh(self):
+        self._wake.set()
+
+    def run(self):
+        logged = False
+        while True:
+            try:
+                self.apps = (running_apps(self.cfg["apps_background"])
+                             if self.cfg["show_apps"] else [])
+            except Exception:
+                if not logged:
+                    log_error("app watcher")
+                    logged = True
+            self._wake.wait(2)
+            self._wake.clear()
+
+    def close(self, key):
+        if key in self.closing:
+            return
+        self.closing.add(key)
+
+        def worker():
+            try:
+                close_app(key)
+                time.sleep(0.3)
+            except Exception:
+                log_error("closing an app")
+            finally:
+                self.closing.discard(key)
+                self.refresh()
+        threading.Thread(target=worker, daemon=True).start()
+
+
 # ------------------------------------------------------------------- clock
 class DesktopClock:
     def __init__(self):
@@ -965,6 +1250,9 @@ class DesktopClock:
 
         self.media = MediaWatcher()
         self.media.start()
+        self.apps = AppWatcher(self.cfg)
+        if IS_WIN:
+            self.apps.start()
 
         self.root = tk.Tk(className="DesktopClock")
         self.root.report_callback_exception = \
@@ -1052,6 +1340,11 @@ class DesktopClock:
             b.bind("<Button-1>", lambda e, k=key: self.media_button(k))
             b.bind("<Button-3>", self._show_menu)
 
+        # Running apps, each with a close button (see update_apps)
+        self.apps_frame = tk.Frame(self.frame)
+        self.apps_frame.grid(row=7, column=0, pady=(6, 0))
+        self._apps_shown = None        # what the line shows now
+
         # Small handle in the corner, visible while the mouse is over
         # the clock. (All four corners can be dragged.)
         self.grip = tk.Label(r, text="◢", bd=0, padx=0, pady=0)
@@ -1062,12 +1355,12 @@ class DesktopClock:
                             self.world_frame,
                             self.media_frame, self.song_label,
                             self.btn_frame, self.btn_prev, self.btn_play,
-                            self.btn_next]
+                            self.btn_next, self.apps_frame]
 
         for w in (r, self.frame, self.time_label, self.date_label,
                   self.status_label, self.alarm_label, self.song_label,
                   self.media_frame, self.world_frame, self.count_label,
-                  self.grip):
+                  self.apps_frame, self.grip):
             self._bind_face(w)
         for w in (self.time_label, self.date_label, self.status_label):
             w.bind("<Double-Button-1>", lambda e: self.open_tools())
@@ -1132,6 +1425,102 @@ class DesktopClock:
                 time_lbl.config(text=text)
         self.world_frame.grid()
 
+    # ------------------------------------------------------ running apps
+    def update_apps(self, force=False):
+        """One "name ✕" per running app, wrapped to the clock's width."""
+        from tkinter import font as tkfont
+        hidden = {h["key"] for h in self.cfg["hidden_apps"]}
+        apps = [a for a in self.apps.apps if a["key"] not in hidden]
+        if not (self.cfg["show_apps"] and self._fits("apps")):
+            apps = []
+        shown = [(a["key"], a["name"], a["background"],
+                  a["key"] in self.apps.closing) for a in apps]
+        if shown == self._apps_shown and not force:
+            return
+        size = max(small_text_size(self.font_size()) - 2, 6)
+        if self._dragging:
+            # Don't replace labels under the mouse: that would end the
+            # drag. Only scale them; _end_drag() does the rest.
+            if force:
+                for row in self.apps_frame.winfo_children():
+                    for w in row.winfo_children():
+                        w.config(font=(w.font_family, size, *w.font_style))
+                if shown:
+                    self.apps_frame.grid()
+                else:
+                    self.apps_frame.grid_remove()
+            return
+        self._apps_shown = shown
+        for child in self.apps_frame.winfo_children():
+            child.destroy()
+        if not shown:
+            self.apps_frame.grid_remove()
+            return
+        fg, bg = self.cfg["text_color"], self.apps_frame.cget("bg")
+        limit = max(self.time_label.winfo_reqwidth(),
+                    self.date_label.winfo_reqwidth())
+        row, used = None, 0
+        for key, name, background, closing in shown:
+            text = name if len(name) <= 20 else name[:19] + "…"
+            style = (FONT, size, "italic") if background else (FONT, size)
+            width = (tkfont.Font(font=style).measure(text)
+                     + tkfont.Font(font=(SYMBOL_FONT, size)).measure("✕")
+                     + 26)
+            if row is None or used + width > limit:
+                row, used = tk.Frame(self.apps_frame, bg=bg), 0
+                row.pack()
+                self._bind_face(row)
+            used += width
+            name_lbl = tk.Label(row, text=text, font=style, fg=fg, bg=bg,
+                                padx=0, pady=0)
+            name_lbl.pack(side="left", padx=(6, 0))
+            self._bind_face(name_lbl)
+            x_lbl = tk.Label(row, text="…" if closing else "✕", fg=fg,
+                             bg=bg, font=(SYMBOL_FONT, size), padx=5, pady=0,
+                             cursor="" if closing else "hand2")
+            x_lbl.pack(side="left", padx=(0, 4))
+            if not closing:
+                x_lbl.bind("<Enter>", lambda e: e.widget.config(fg="#FF5555"))
+                x_lbl.bind("<Leave>", lambda e: e.widget.config(
+                    fg=self.cfg["text_color"]))
+                x_lbl.bind("<Button-1>", lambda e, k=key: self._close_app(k))
+            name_lbl.font_family, x_lbl.font_family = FONT, SYMBOL_FONT
+            name_lbl.font_style = style[2:]
+            x_lbl.font_style = ()
+            # "break": the clock itself must not react to the click too.
+            for w in (name_lbl, x_lbl):
+                w.bind("<Button-3>", lambda e, k=key, n=name:
+                       self._show_app_menu(e, k, n))
+        self.apps_frame.grid()
+
+    def _close_app(self, key):
+        self.apps.close(key)
+        self.root.after_idle(self.update_apps)
+        return "break"
+
+    def _show_app_menu(self, event, key, name):
+        m = self.app_menu
+        m.delete(0, "end")
+        m.add_command(label=f"Close {name}",
+                      command=lambda: self._close_app(key))
+        m.add_command(label=f"Don't show {name} here",
+                      command=lambda: self._hide_app(key, name))
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
+    def _hide_app(self, key, name):
+        self.cfg["hidden_apps"].append({"key": key, "name": name})
+        save_settings(self.cfg)
+        self.update_apps()
+
+    def _unhide_apps(self):
+        self.cfg["hidden_apps"] = []
+        save_settings(self.cfg)
+        self.update_apps()
+
     # ------------------------------------------------------------- menu
     def _build_menu(self):
         c = self.cfg
@@ -1152,6 +1541,9 @@ class DesktopClock:
         self.v_music = tk.StringVar(value=c["music_bar"])
         self.v_next = tk.BooleanVar(value=c["show_next_alarm"])
         self.v_world = tk.BooleanVar(value=c["show_world"])
+        self.v_apps = tk.BooleanVar(value=c["show_apps"])
+        self.v_apps_bg = tk.BooleanVar(value=c["apps_background"])
+        self.app_menu = tk.Menu(self.root, tearoff=0)
         self.v_ring = tk.IntVar(value=c["ring_seconds"])
         self.v_after = tk.StringVar(value=c["after_ring"])
         self.v_escalate = tk.BooleanVar(value=c["escalate"])
@@ -1230,6 +1622,17 @@ class DesktopClock:
                           variable=self.v_next, command=ch)
         m.add_checkbutton(label="Show world clocks on clock",
                           variable=self.v_world, command=ch)
+        if IS_WIN:
+            apps = tk.Menu(m, tearoff=0)
+            apps.add_checkbutton(label="Show running apps on clock",
+                                 variable=self.v_apps, command=ch)
+            apps.add_checkbutton(label="Include apps without a window "
+                                       "(Discord, Telegram...)",
+                                 variable=self.v_apps_bg, command=ch)
+            apps.add_separator()
+            apps.add_command(label="Show hidden apps again",
+                             command=self._unhide_apps)
+            m.add_cascade(label="Running apps", menu=apps)
         m.add_separator()
 
         view = tk.Menu(m, tearoff=0)
@@ -1344,6 +1747,9 @@ class DesktopClock:
         c["music_bar"] = self.v_music.get()
         c["show_next_alarm"] = self.v_next.get()
         c["show_world"] = self.v_world.get()
+        c["show_apps"] = self.v_apps.get()
+        c["apps_background"] = self.v_apps_bg.get()
+        self.apps.refresh()
         c["ring_seconds"] = self.v_ring.get()
         c["after_ring"] = self.v_after.get()
         c["escalate"] = self.v_escalate.get()
@@ -1456,6 +1862,7 @@ class DesktopClock:
         self.update_next_alarm()
         self.update_world_clocks()
         self._update_media_bar(force=True)
+        self.update_apps(force=True)
 
     def _wheel_resize(self, event):
         if self.cfg["locked"] or not event.delta:
@@ -1563,6 +1970,7 @@ class DesktopClock:
         for w in self._bg_widgets:
             w.config(bg=bg)
         self._style_world_rows()
+        self.update_apps(force=True)
 
     def _hover_step(self):
         """In transparent mode, show a faint box while the mouse is over
@@ -1806,6 +2214,7 @@ class DesktopClock:
     def _end_drag(self, event):
         self._dragging = False
         self._resize = None
+        self.update_apps(force=True)
         self.root.update_idletasks()
         if self._drag_from != (*self._position(), self.font_size()):
             self._save_position()      # not after a plain click
@@ -2151,6 +2560,7 @@ class DesktopClock:
             self._check_pomo()
             self._update_status()
             self._update_media_bar()
+            self.update_apps()
             self._hover_step()
             self._grip_step()
             self._fullscreen_step()
